@@ -1,8 +1,8 @@
 /**
  * Panawala, CPA website form backend.
- * - Contact form  -> "Contact" tab + notification email
- * - Booking flow  -> live slots from Google Calendar, creates the event (with Meet link and invite),
- *                    "Bookings" tab + notification email
+ * - Contact form          -> "Contact" tab + notification email
+ * - Book a consultation   -> "Consultation requests" tab + notification email.
+ *                            No time is picked on the site; the firm contacts the client to set one.
  *
  * Deploy as a web app bound to the Google Sheet. Setup steps: apps-script/README.md
  *
@@ -11,57 +11,26 @@
 
 var CONFIG = {
   // Who receives the "new form submission" emails. Comma separate several addresses.
-  NOTIFY_EMAILS: 'development.aheadtech360@gmail.com',
+  NOTIFY_EMAILS: 'Mhuzaifa@panawalacpa.com',
 
-  // Calendar used for availability and new bookings. 'primary' = the deploying account's main calendar.
-  CALENDAR_ID: 'primary',
-
-  // Business time zone. Slot times below are in this zone. Visitors see them in their own zone.
-  TIME_ZONE: 'America/Chicago',
-
-  // Bookable start times each weekday (24h, business time zone). Same as the wireframe.
-  SLOT_TIMES: ['09:00', '10:30', '12:00', '13:30', '15:00', '16:30'],
-
-  // Meeting length in minutes. CONFIRM WITH CLIENT.
-  MEETING_MINUTES: 30,
-
-  // Show this many days that have at least one open slot (wireframe shows 5).
-  DAYS_TO_SHOW: 5,
-  MAX_DAYS_TO_SCAN: 30,
-  FIRST_DAY_OFFSET: 1, // 1 = start tomorrow, like the wireframe
-  MIN_NOTICE_HOURS: 12,
-  WORK_DAYS: [1, 2, 3, 4, 5], // 1 = Monday ... 7 = Sunday
-  BLOCKED_DATES: [], // e.g. ['2026-12-25']
-
-  ADD_MEET_LINK: true,
   BUSINESS_NAME: 'Panawala, CPA',
   CONTACT_SHEET: 'Contact',
-  BOOKING_SHEET: 'Bookings',
+  BOOKING_SHEET: 'Consultation requests',
   SPAM_SHEET: 'Spam'
 };
 
 var SPAM_HEADERS = ['Submitted at', 'Form', 'Name', 'Email', 'Trap field value', 'Message'];
 
 var CONTACT_HEADERS = ['Submitted at', 'Name', 'Email', 'Phone', 'Message', 'Page'];
-var BOOKING_HEADERS = ['Submitted at', 'Meeting (business time)', 'Meeting (client local)', 'Client time zone',
-  'Name', 'Email', 'Phone', 'Help for', 'Services', 'Industry', 'Business type', 'State', 'Employees', 'Notes',
-  'Meet link', 'Calendar event', 'Status'];
+var BOOKING_HEADERS = ['Submitted at', 'Name', 'Email', 'Phone', 'Help for', 'Services', 'Industry',
+  'Business type', 'State', 'Employees', 'Notes', 'Status'];
 
 /* ------------------------------------------------------------------ */
 /* Web app entry points                                                */
 /* ------------------------------------------------------------------ */
 
-function doGet(e) {
-  try {
-    var action = (e && e.parameter && e.parameter.action) || '';
-    if (action === 'availability') {
-      return json_({ ok: true, timeZone: CONFIG.TIME_ZONE, days: getAvailability_() });
-    }
-    return json_({ ok: true, service: 'panawala-forms' });
-  } catch (err) {
-    console.error(err);
-    return json_({ ok: false, code: 'server_error' });
-  }
+function doGet() {
+  return json_({ ok: true, service: 'panawala-forms' });
 }
 
 function doPost(e) {
@@ -112,7 +81,7 @@ function handleContact_(d) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Booking                                                             */
+/* Book a consultation (request only, time is set later by the firm)   */
 /* ------------------------------------------------------------------ */
 
 function handleBooking_(d) {
@@ -126,158 +95,27 @@ function handleBooking_(d) {
     notes: clean_(d.notes, 3000, true),
     name: clean_(d.name, 120),
     email: clean_(d.email, 200),
-    phone: clean_(d.phone, 40),
-    start: clean_(d.start, 40),
-    clientTimeZone: clean_(d.clientTimeZone, 60),
-    clientWhen: clean_(d.clientWhen, 120)
+    phone: clean_(d.phone, 40)
   };
-  if (!f.who || !f.services.length || !f.industry || !f.name || !isEmail_(f.email) || !f.phone || !f.start) {
+  if (!f.who || !f.services.length || !f.industry || !f.name || !isEmail_(f.email) || !f.phone) {
     return { ok: false, code: 'invalid' };
   }
-  var start = new Date(f.start);
-  if (isNaN(start.getTime())) return { ok: false, code: 'invalid' };
+  // Skip the same request sent again within 60 seconds (double click, refresh).
+  if (isRateLimited_(('booking:' + f.email.toLowerCase() + ':' + f.services.join('|')).slice(0, 240), 60)) return { ok: true };
 
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return { ok: false, code: 'busy' };
-  var event;
-  try {
-    // Only accept a start time that is one of the currently open slots.
-    if (!isSlotOpen_(start)) return { ok: false, code: 'slot_taken' };
-    var end = new Date(start.getTime() + CONFIG.MEETING_MINUTES * 60000);
-    event = createEvent_(f, start, end);
-  } finally {
-    lock.releaseLock();
-  }
-
-  var businessWhen = Utilities.formatDate(start, CONFIG.TIME_ZONE, "EEEE, MMMM d, yyyy 'at' h:mm a z");
   appendRow_(CONFIG.BOOKING_SHEET, BOOKING_HEADERS, [
-    new Date(), businessWhen, f.clientWhen, f.clientTimeZone,
-    f.name, f.email, f.phone, f.who, f.services.join(', '), f.industry, f.entity, f.state, f.employees, f.notes,
-    event.hangoutLink || '', event.htmlLink || '', 'Booked'
+    new Date(), f.name, f.email, f.phone, f.who, f.services.join(', '), f.industry,
+    f.entity, f.state, f.employees, f.notes, 'New, contact to set a time'
   ]);
 
-  notify_('New consultation booked: ' + f.name + ', ' + businessWhen, f.email, [
-    ['When', businessWhen + (f.clientWhen ? ' (client sees: ' + f.clientWhen + ', ' + f.clientTimeZone + ')' : '')],
+  notify_('New consultation request: ' + f.name, f.email, [
     ['Name', f.name], ['Email', f.email], ['Phone', f.phone],
     ['Help for', f.who], ['Services', f.services.join(', ')], ['Industry', f.industry],
     ['Business type', f.entity || 'Not given'], ['State', f.state || 'Not given'],
     ['Employees', f.employees || 'Not given'], ['Notes', f.notes || 'None'],
-    ['Meet link', event.hangoutLink || 'None'], ['Calendar event', event.htmlLink || '']
+    ['Next step', 'Contact the client to set a consultation time.']
   ]);
-
-  return { ok: true, meetLink: event.hangoutLink || '' };
-}
-
-function createEvent_(f, start, end) {
-  var lines = [
-    'Booked from the website.',
-    '',
-    'Name: ' + f.name,
-    'Email: ' + f.email,
-    'Phone: ' + f.phone,
-    'Help for: ' + f.who,
-    'Services: ' + f.services.join(', '),
-    'Industry: ' + f.industry,
-    'Business type: ' + (f.entity || 'Not given'),
-    'State: ' + (f.state || 'Not given'),
-    'Employees: ' + (f.employees || 'Not given'),
-    'Notes: ' + (f.notes || 'None')
-  ];
-  var resource = {
-    summary: 'Consultation: ' + f.name + ' and ' + CONFIG.BUSINESS_NAME,
-    description: lines.join('\n'),
-    start: { dateTime: start.toISOString(), timeZone: CONFIG.TIME_ZONE },
-    end: { dateTime: end.toISOString(), timeZone: CONFIG.TIME_ZONE },
-    attendees: [{ email: f.email, displayName: f.name }],
-    reminders: { useDefault: true }
-  };
-  if (CONFIG.ADD_MEET_LINK) {
-    resource.conferenceData = {
-      createRequest: { requestId: Utilities.getUuid(), conferenceSolutionKey: { type: 'hangoutsMeet' } }
-    };
-  }
-  // sendUpdates 'all' emails the calendar invite to the client.
-  return Calendar.Events.insert(resource, CONFIG.CALENDAR_ID, {
-    conferenceDataVersion: CONFIG.ADD_MEET_LINK ? 1 : 0,
-    sendUpdates: 'all'
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Availability                                                        */
-/* ------------------------------------------------------------------ */
-
-// Returns [{ date: 'yyyy-MM-dd', slots: [{ start: ISO, end: ISO }] }]
-function getAvailability_() {
-  var candidates = candidateDays_();
-  if (!candidates.length) return [];
-  var allSlots = [];
-  candidates.forEach(function (day) { allSlots = allSlots.concat(day.slots); });
-  var busy = busyBetween_(allSlots[0].start, allSlots[allSlots.length - 1].end);
-  var minStart = Date.now() + CONFIG.MIN_NOTICE_HOURS * 3600000;
-
-  var out = [];
-  for (var i = 0; i < candidates.length && out.length < CONFIG.DAYS_TO_SHOW; i++) {
-    var open = candidates[i].slots.filter(function (s) {
-      return s.start.getTime() >= minStart && !overlaps_(s, busy);
-    });
-    if (open.length) {
-      out.push({
-        date: candidates[i].date,
-        slots: open.map(function (s) { return { start: s.start.toISOString(), end: s.end.toISOString() }; })
-      });
-    }
-  }
-  return out;
-}
-
-function isSlotOpen_(start) {
-  var days = getAvailability_();
-  var iso = start.toISOString();
-  return days.some(function (d) {
-    return d.slots.some(function (s) { return s.start === iso; });
-  });
-}
-
-function candidateDays_() {
-  var tz = CONFIG.TIME_ZONE;
-  var today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  var noon = Utilities.parseDate(today + ' 12:00', tz, 'yyyy-MM-dd HH:mm').getTime();
-  var days = [];
-  for (var i = CONFIG.FIRST_DAY_OFFSET; i < CONFIG.FIRST_DAY_OFFSET + CONFIG.MAX_DAYS_TO_SCAN; i++) {
-    var probe = new Date(noon + i * 86400000);
-    var date = Utilities.formatDate(probe, tz, 'yyyy-MM-dd');
-    var dow = Number(Utilities.formatDate(probe, tz, 'u'));
-    if (CONFIG.WORK_DAYS.indexOf(dow) === -1 || CONFIG.BLOCKED_DATES.indexOf(date) > -1) continue;
-    days.push({
-      date: date,
-      slots: CONFIG.SLOT_TIMES.map(function (t) {
-        var s = Utilities.parseDate(date + ' ' + t, tz, 'yyyy-MM-dd HH:mm');
-        return { start: s, end: new Date(s.getTime() + CONFIG.MEETING_MINUTES * 60000) };
-      })
-    });
-  }
-  return days;
-}
-
-function busyBetween_(from, to) {
-  var res = Calendar.Freebusy.query({
-    timeMin: from.toISOString(),
-    timeMax: to.toISOString(),
-    items: [{ id: CONFIG.CALENDAR_ID }]
-  });
-  var cals = res.calendars || {};
-  var busy = [];
-  Object.keys(cals).forEach(function (k) {
-    (cals[k].busy || []).forEach(function (b) {
-      busy.push({ start: new Date(b.start), end: new Date(b.end) });
-    });
-  });
-  return busy;
-}
-
-function overlaps_(slot, busy) {
-  return busy.some(function (b) { return slot.start < b.end && slot.end > b.start; });
+  return { ok: true };
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,8 +199,7 @@ function setup() {
       sh.setFrozenRows(1);
     }
   });
-  var days = getAvailability_();
-  console.log('Setup done. Open days found: ' + days.length + '. Emails left today: ' + MailApp.getRemainingDailyQuota());
+  console.log('Setup done. Emails left today: ' + MailApp.getRemainingDailyQuota());
 }
 
 // Logs which spreadsheet this script writes to, its tabs and row counts.
